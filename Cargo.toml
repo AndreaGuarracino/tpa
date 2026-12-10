@@ -16,8 +16,8 @@ bgzip = "0.3"
 rayon = "1.11"
 noodles = { version = "0.100.0", features = ["bgzf"] }
 
-lib_wfa2 = { git = "https://github.com/AndreaGuarracino/lib_wfa2", rev = "409aa9cc980cfb03d58b5d6042f393d8d87f22cc" }
-tracepoints = { git = "https://github.com/GuarracinoLab/tracepoints", rev = "904a9d335504dce461b21fe73a553321b69e6427" }
+lib_wfa2 = { git = "https://github.com/AndreaGuarracino/lib_wfa2", rev = "05aff6313dac58c5fe556591f4a1b1338670121d" }
+tracepoints = { git = "https://github.com/GuarracinoLab/tracepoints", rev = "4cef2a524f2812f1b8c6d0fdce4e07d06dd862c6" }
 
 [dev-dependencies]
 rand = "0.8"
