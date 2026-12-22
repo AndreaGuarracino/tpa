@@ -359,7 +359,10 @@ fn parallel_pass1_plain(
                 let mut hist = [HashMap::new(), HashMap::new()];
                 let mut count = 0u64;
                 let full_parse = huffman_streams.contains(&true)
-                    || contig_table.is_some() && tp_type == TracepointType::Fastga;
+                    || matches!(
+                        tp_type,
+                        TracepointType::Fastga | TracepointType::FastgaNoDiff
+                    );
                 for_each_plain_line(input_path, beg, end, |_, line| {
                     if full_parse {
                         if let Ok(records) = parse_paf(
@@ -531,7 +534,10 @@ pub fn paf_to_tpa(
     let mut delta_histogram = [HashMap::new(), HashMap::new()];
 
     let contig_table = config.contig_table.as_ref();
-    let multi_record = contig_table.is_some() && config.tp_type == TracepointType::Fastga;
+    let multi_record = matches!(
+        config.tp_type,
+        TracepointType::Fastga | TracepointType::FastgaNoDiff
+    );
 
     let parse_record =
         |line: &str, line_num: usize, table: &mut StringTable| -> Option<Vec<CompactRecord>> {
@@ -1499,8 +1505,8 @@ fn parse_paf_readonly(
 }
 
 // Shared parse body. `resolve(name, len) -> id` either interns (pass 1) or looks up (pass 2).
-// Called query first, then target. Returns one record per input line, except contig-aware fastga
-// (contig_table set), which emits one record per contig/overflow segment.
+// Called query first, then target. Returns one record per input line, except FASTGA types, which
+// give one record per contig piece and per indel longer than the spacing.
 fn parse_paf_with<F: FnMut(&str, u64) -> io::Result<u64>>(
     line: &str,
     tp_type: TracepointType,
@@ -1581,96 +1587,90 @@ fn parse_paf_with<F: FnMut(&str, u64) -> io::Result<u64>>(
                     cigar_to_variable_tracepoints(cigar_str, max_complexity, complexity_metric);
                 TracepointData::Variable(tps)
             }
-            TracepointType::Fastga => {
+            TracepointType::Fastga | TracepointType::FastgaNoDiff => {
+                // One record per contig piece and per indel longer than the spacing: the tracepoints
+                // of two segments cannot share one record, their coordinates do not follow on.
                 let complement = strand == '-';
-                let qcontigs = contig_table.and_then(|t| t.get(query_name));
-                let tcontigs = contig_table.and_then(|t| t.get(target_name));
-                if qcontigs.is_some() || tcontigs.is_some() {
-                    // Contig-aware: emit ONE record per contig/overflow segment (same structure as
-                    // `encode --fastga-contigs`), since the segments have distinct coordinate frames
-                    // (contig-local grids, RC target on '-') and cannot be flattened into one record.
-                    let empty: Vec<(usize, usize)> = Vec::new();
-                    let tlen = target_len as usize;
-                    let segments = cigar_to_tracepoints_fastga_with_contigs(
+                let (qlen, tlen) = (query_len as usize, target_len as usize);
+                let (qs, qe) = (query_start as usize, query_end as usize);
+                let (ts, te) = (target_start as usize, target_end as usize);
+                let contigs = |name| {
+                    contig_table
+                        .filter(|_| tp_type == TracepointType::Fastga)
+                        .and_then(|t| t.get(name))
+                };
+                let (qcontigs, tcontigs) = (contigs(query_name), contigs(target_name));
+                let mut segments = if qcontigs.is_some() || tcontigs.is_some() {
+                    cigar_to_tracepoints_fastga_with_contigs(
                         cigar_str,
                         max_complexity,
-                        query_start as usize,
-                        query_end as usize,
-                        query_len as usize,
-                        target_start as usize,
-                        target_end as usize,
+                        qs,
+                        qe,
+                        qlen,
+                        ts,
+                        te,
                         tlen,
                         complement,
-                        qcontigs.unwrap_or(&empty),
-                        tcontigs.unwrap_or(&empty),
-                    );
-                    let query_name_id = resolve(query_name, query_len as u64)?;
-                    let target_name_id = resolve(target_name, target_len as u64)?;
-                    let mut out = Vec::with_capacity(segments.len());
-                    for (i, (seg_tps, (sqs, sqe, sts, ste))) in segments.into_iter().enumerate() {
-                        // _with_contigs returns RC target coords on '-'; store forward (like encode).
-                        let (out_ts, out_te) = if complement {
-                            (tlen - ste, tlen - sts)
-                        } else {
-                            (sts, ste)
-                        };
-                        let seg_diff: usize = seg_tps.iter().map(|(d, _)| *d).sum();
-                        let aln_len = sqe.saturating_sub(sqs);
-                        out.push(CompactRecord {
-                            query_name_id,
-                            query_start: sqs as u64,
-                            query_end: sqe as u64,
-                            strand,
-                            target_name_id,
-                            target_start: out_ts as u64,
-                            target_end: out_te as u64,
-                            residue_matches: aln_len.saturating_sub(seg_diff) as u64,
-                            alignment_block_len: aln_len as u64,
-                            mapping_quality,
-                            tracepoints: TracepointData::Fastga(seg_tps),
-                            // Line-level tags belong to the alignment, not each segment: hand them to the
-                            // first segment (move, no clone) and leave the rest empty. Avoids a per-segment
-                            // Vec alloc + tag copy, and keeps Tag/TagValue Clone-free.
-                            tags: if i == 0 {
-                                std::mem::take(&mut tags)
-                            } else {
-                                Vec::new()
-                            },
-                        });
-                    }
-                    return Ok(out);
+                        qcontigs.map_or(&[], |v| v),
+                        tcontigs.map_or(&[], |v| v),
+                    )
+                } else {
+                    cigar_to_tracepoints_fastga(
+                        cigar_str,
+                        max_complexity,
+                        qs,
+                        qe,
+                        qlen,
+                        ts,
+                        te,
+                        tlen,
+                        complement,
+                    )
+                };
+                let whole = segments.len() == 1 && qcontigs.is_none() && tcontigs.is_none();
+                if !whole {
+                    segments.retain(|(tps, _)| !tps.is_empty() && tps[..] != [(0, 0)]);
                 }
-                let segments = cigar_to_tracepoints_fastga(
-                    cigar_str,
-                    max_complexity,
-                    query_start as usize,
-                    query_end as usize,
-                    query_len as usize,
-                    target_start as usize,
-                    target_end as usize,
-                    target_len as usize,
-                    complement,
-                );
-                // Flatten all segments into single tracepoint list
-                let tps: Vec<(usize, usize)> =
-                    segments.into_iter().flat_map(|(tps, _)| tps).collect();
-                TracepointData::Fastga(tps)
-            }
-            TracepointType::FastgaNoDiff => {
-                let complement = strand == '-';
-                let segments = cigar_to_tracepoints_fastga_nodiff(
-                    cigar_str,
-                    max_complexity,
-                    query_start as usize,
-                    query_end as usize,
-                    query_len as usize,
-                    target_start as usize,
-                    target_end as usize,
-                    target_len as usize,
-                    complement,
-                );
-                let tps: Vec<usize> = segments.into_iter().flat_map(|(tps, _)| tps).collect();
-                TracepointData::FastgaNoDiff(tps)
+                let query_name_id = resolve(query_name, query_len as u64)?;
+                let target_name_id = resolve(target_name, target_len as u64)?;
+                let mut out = Vec::with_capacity(segments.len());
+                for (seg_tps, (sqs, sqe, sts, ste)) in segments {
+                    // The target of '-' is on the reverse complement; store it forward (like encode).
+                    let (query_start, query_end, target_start, target_end) = if whole {
+                        (qs, qe, ts, te)
+                    } else if complement {
+                        (sqs, sqe, tlen - ste, tlen - sts)
+                    } else {
+                        (sqs, sqe, sts, ste)
+                    };
+                    let (residue_matches, alignment_block_len) = if whole {
+                        (residue_matches as u64, alignment_block_len as u64)
+                    } else {
+                        let diff: usize = seg_tps.iter().map(|(d, _)| *d).sum();
+                        let len = sqe.saturating_sub(sqs);
+                        (len.saturating_sub(diff) as u64, len as u64)
+                    };
+                    out.push(CompactRecord {
+                        query_name_id,
+                        query_start: query_start as u64,
+                        query_end: query_end as u64,
+                        strand,
+                        target_name_id,
+                        target_start: target_start as u64,
+                        target_end: target_end as u64,
+                        residue_matches,
+                        alignment_block_len,
+                        mapping_quality,
+                        tracepoints: if tp_type == TracepointType::Fastga {
+                            TracepointData::Fastga(seg_tps)
+                        } else {
+                            TracepointData::FastgaNoDiff(seg_tps.into_iter().map(|t| t.1).collect())
+                        },
+                        // The tags of the line go to its first record
+                        tags: std::mem::take(&mut tags),
+                    });
+                }
+                return Ok(out);
             }
         }
     } else {

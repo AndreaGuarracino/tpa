@@ -1080,3 +1080,51 @@ fn streamed_positions_match_the_index() {
     }
     fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn a_long_indel_splits_a_fastga_alignment_in_two_records() {
+    let dir = tmpdir("long_indel");
+    let paf = dir.join("in.paf");
+    // 1000 =, 150 bp deletion, 850 =, with one mismatch: '-' reads the CIGAR from the target start
+    let line = |strand| {
+        format!("q\t1950\t0\t1850\t{strand}\tt\t2100\t0\t2000\t1849\t2000\t60\tcg:Z:500=1X499=150D850=\n")
+    };
+    fs::write(&paf, line('+') + &line('-')).unwrap();
+    for tp_type in [TracepointType::Fastga, TracepointType::FastgaNoDiff] {
+        for all_records in [false, true] {
+            let tpa = dir.join(format!("{tp_type:?}.{all_records}.tpa"));
+            let mut cfg = config("raw-nocomp", tp_type);
+            cfg.all_records = all_records;
+            paf_to_tpa(paf.to_str().unwrap(), tpa.to_str().unwrap(), cfg).unwrap();
+            let mut reader = TpaReader::new(tpa.to_str().unwrap()).unwrap();
+            let got: Vec<_> = (0..reader.header().num_records())
+                .map(|i| {
+                    let r = reader.get_compact_record(i).unwrap();
+                    let advance: usize = match &r.tracepoints {
+                        TracepointData::Fastga(v) => v.iter().map(|t| t.1).sum(),
+                        TracepointData::FastgaNoDiff(v) => v.iter().sum(),
+                        _ => unreachable!(),
+                    };
+                    assert_eq!(advance as u64, r.target_end - r.target_start);
+                    (
+                        r.strand,
+                        r.query_start,
+                        r.query_end,
+                        r.target_start,
+                        r.target_end,
+                    )
+                })
+                .collect();
+            assert_eq!(
+                got,
+                [
+                    ('+', 0, 1000, 0, 1000),
+                    ('+', 1000, 1850, 1150, 2000),
+                    ('-', 0, 850, 1150, 2000),
+                    ('-', 850, 1850, 0, 1000),
+                ]
+            );
+        }
+    }
+    fs::remove_dir_all(dir).ok();
+}
