@@ -7,7 +7,8 @@ use std::io::{Cursor, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use tpa::{
-    bgzf, build_index_per_record, paf_to_tpa, read_standard_tracepoints_at_offset_with_strategies,
+    bgzf, build_index_all_records, build_index_per_record, paf_to_tpa,
+    read_standard_tracepoints_at_offset_with_strategies,
     read_standard_tracepoints_at_offset_with_tables, read_standard_tracepoints_at_vpos,
     read_standard_tracepoints_at_vpos_with_tables, read_varint, tpa_to_paf, ComplexityMetric,
     CompressionConfig, CompressionLayer, CompressionStrategy, Distance, HuffmanTables, TpaHeader,
@@ -1019,4 +1020,63 @@ fn bgzip_level_is_rejected_outside_zero_to_nine() {
         }
     }
     fs::remove_dir_all(dir).ok();
+}
+
+/// Streamed positions equal the `.tpa.idx` positions, and the positional reader reads them.
+#[test]
+fn streamed_positions_match_the_index() {
+    let dir = tmpdir("positions");
+    let paf = dir.join("in.paf");
+    make_paf(&paf, 3000, true);
+    for all_records in [false, true] {
+        let tpa = dir.join(format!("{all_records}.tpa"));
+        let mut cfg = config("huffman", TracepointType::Standard);
+        cfg.all_records = all_records;
+        paf_to_tpa(paf.to_str().unwrap(), tpa.to_str().unwrap(), cfg).unwrap();
+        let path = tpa.to_str().unwrap();
+        let index = if all_records {
+            build_index_all_records(path)
+        } else {
+            build_index_per_record(path)
+        }
+        .unwrap();
+        let mut full = TpaReader::new(path).unwrap();
+        let mut positional = TpaReader::new_positional(path).unwrap();
+        for threads in [1, 4] {
+            let mut iter = TpaReader::new_streaming(path)
+                .unwrap()
+                .iter_record_metadata(threads)
+                .unwrap();
+            let mut id = 0;
+            while let Some(item) = iter.next_with_position() {
+                let (pos, meta) = item.unwrap();
+                assert_eq!(
+                    Some(pos),
+                    index.get_position(id),
+                    "record {id}, {threads} threads"
+                );
+                let (a, b) = (
+                    full.get_compact_record(id).unwrap(),
+                    positional.get_compact_record_at_offset(pos).unwrap(),
+                );
+                assert_eq!(
+                    (meta.query_start, meta.target_end),
+                    (b.query_start, b.target_end)
+                );
+                assert_eq!(
+                    format!("{:?}", a.tracepoints),
+                    format!("{:?}", b.tracepoints)
+                );
+                id += 1;
+            }
+            assert_eq!(id, 3000);
+            // Several BGZF blocks, so positions cross block boundaries
+            assert!(
+                !all_records
+                    || index.get_position(0).unwrap() >> 16
+                        < index.get_position(2999).unwrap() >> 16
+            );
+        }
+    }
+    fs::remove_dir_all(&dir).ok();
 }

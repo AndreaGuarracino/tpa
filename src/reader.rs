@@ -162,6 +162,32 @@ impl TpaReader {
         })
     }
 
+    /// Random-access open: header and decoding tables only, with no `.tpa.idx` and no string table.
+    /// Read records at positions from `StreamingMetadataIterator::next_with_position`
+    /// with `get_compact_record_at_offset` or `get_tracepoints_at_offset`.
+    pub fn new_positional(tpa_path: &str) -> io::Result<Self> {
+        let mut file = File::open(tpa_path)?;
+        let (header, huffman_tables) = read_header_and_tables(&mut file)?;
+        let string_table_pos = file.stream_position()?;
+        let (file, bgzf_reader) = if header.all_records() {
+            let buf_reader = BufReader::with_capacity(131072, file);
+            (None, Some(bgzf::io::Reader::new(buf_reader)))
+        } else {
+            (Some(file), None)
+        };
+        Ok(Self {
+            file,
+            bgzf_reader,
+            index: TpaIndex::empty(),
+            header,
+            string_table: StringTable::new(),
+            string_table_pos,
+            tpa_path: Some(tpa_path.to_string()),
+            bgzf_section_start: 0,
+            huffman_tables,
+        })
+    }
+
     /// Open a per-record compressed TPA file
     fn open_per_record_mode(
         tpa_path: &str,
@@ -473,9 +499,10 @@ impl TpaReader {
 
         if num_records == 0 {
             return Ok(StreamingMetadataIterator {
-                inner: StreamingReaderInner::Plain(BufReader::new(File::open("/dev/null")?)),
+                inner: StreamingReaderInner::Plain(BufReader::new(File::open("/dev/null")?), 0),
                 remaining: 0,
                 tp_type,
+                section_start: 0,
             });
         }
 
@@ -509,13 +536,14 @@ impl TpaReader {
                 .get_position(0)
                 .ok_or_else(|| err_out_of_bounds(0))?;
             file.seek(SeekFrom::Start(first_pos))?;
-            StreamingReaderInner::Plain(BufReader::with_capacity(131072, file))
+            StreamingReaderInner::Plain(BufReader::with_capacity(131072, file), first_pos)
         };
 
         Ok(StreamingMetadataIterator {
             inner,
             remaining: num_records,
             tp_type,
+            section_start: self.bgzf_section_start,
         })
     }
 
@@ -823,7 +851,8 @@ impl<'a> Iterator for RecordIterator<'a> {
 
 /// Reader enum for streaming metadata iteration (owns its reader).
 enum StreamingReaderInner {
-    Plain(BufReader<File>),
+    /// Per-record mode, with the file offset of the next unread byte
+    Plain(BufReader<File>, u64),
     Bgzf(bgzf::io::Reader<BufReader<File>>),
     MultithreadedBgzf(bgzf::io::MultithreadedReader<File>),
 }
@@ -831,7 +860,11 @@ enum StreamingReaderInner {
 impl Read for StreamingReaderInner {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         match self {
-            StreamingReaderInner::Plain(r) => r.read(buf),
+            StreamingReaderInner::Plain(r, pos) => {
+                let n = r.read(buf)?;
+                *pos += n as u64;
+                Ok(n)
+            }
             StreamingReaderInner::Bgzf(r) => r.read(buf),
             StreamingReaderInner::MultithreadedBgzf(r) => r.read(buf),
         }
@@ -842,17 +875,34 @@ pub struct StreamingMetadataIterator {
     inner: StreamingReaderInner,
     remaining: u64,
     tp_type: TracepointType,
+    /// File offset of the BGZF section, which the BGZF readers count from
+    section_start: u64,
+}
+
+impl StreamingMetadataIterator {
+    /// Next record with its position: a BGZF virtual position (all-records mode) or
+    /// a file offset (per-record mode), as `get_compact_record_at_offset` takes.
+    pub fn next_with_position(&mut self) -> Option<io::Result<(u64, CompactRecord)>> {
+        if self.remaining == 0 {
+            return None;
+        }
+        self.remaining -= 1;
+        let shift = |vpos: bgzf::VirtualPosition| u64::from(vpos) + (self.section_start << 16);
+        let position = match &self.inner {
+            StreamingReaderInner::Plain(_, pos) => *pos,
+            StreamingReaderInner::Bgzf(r) => shift(r.virtual_position()),
+            StreamingReaderInner::MultithreadedBgzf(r) => shift(r.virtual_position()),
+        };
+        Some(read_record_metadata(&mut self.inner, self.tp_type).map(|r| (position, r)))
+    }
 }
 
 impl Iterator for StreamingMetadataIterator {
     type Item = io::Result<CompactRecord>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        if self.remaining == 0 {
-            return None;
-        }
-        self.remaining -= 1;
-        Some(read_record_metadata(&mut self.inner, self.tp_type))
+        self.next_with_position()
+            .map(|r| r.map(|(_, record)| record))
     }
 }
 
